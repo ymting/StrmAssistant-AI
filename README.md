@@ -46,13 +46,18 @@
 
 **自行编译**
 
+已将宿主内部 SQLite 接口全部改为纯反射调用，Fork 或克隆仓库后无需任何外部私有 DLL，安装 .NET 8 SDK 即可直接编译：
+
 ```bash
 dotnet build StrmAssistant/StrmAssistant.csproj -c Release
 ```
 
-默认会通过 ILRepack 把依赖合并输出到 `%AppData%\Emby-Server\programdata\plugins\StrmAssistantLite.dll`；
-只想要编译产物可加 `-p:SkipPostBuild=true`，结果在 `StrmAssistant/bin/Release/netstandard2.1/`。
+默认会通过 `ILRepack` 合并依赖并输出到 `dist/StrmAssistantLite.dll`；
+只想生成未合并产物可加 `-p:SkipPostBuild=true`，结果在 `StrmAssistant/bin/Release/netstandard2.1/`。
 注意单纯 `SkipPostBuild=true` 的产物**不含 Harmony**，不能直接用，需要自行合并 `0Harmony.dll` 与 `ChineseConverter.dll`。
+
+- 推送到 `dev` 分支或提交 PR 时，GitHub Actions 会自动编译并在 `dev` 上更新 `dev-latest` 测试版（Pre-release）；
+- 推送 `v*` 正式标签时会自动构建并附带发布 `StrmAssistantLite.dll`。
 
 ### 第三方插件适配
 

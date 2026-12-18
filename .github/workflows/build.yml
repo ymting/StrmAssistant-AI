@@ -3,16 +3,18 @@ name: Build Plugin
 on:
   push:
     branches:
-      - tab-ui
-      - simple-ui
-      - lite
       - dev
+      - main
+    tags:
+      - 'v*'
   pull_request:
     branches:
-      - tab-ui
-      - simple-ui
-      - lite
       - dev
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -20,23 +22,90 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v3
+        uses: actions/setup-dotnet@v4
         with:
-          # ILRepack 2.0.42 是 .NET 8 程序，Harmony 2.3.3 也需要较新 SDK，6.x 构建会失败
           dotnet-version: '8.0.x'
 
       - name: Restore dependencies
-        run: dotnet restore
+        run: dotnet restore StrmAssistant/StrmAssistant.csproj
 
-      - name: Build the project
-        run: dotnet build --no-restore --configuration Release
+      - name: Build and ILRepack
+        run: dotnet build StrmAssistant/StrmAssistant.csproj -c Release --no-restore
 
-      - name: Upload artifact
+      - name: Inspect build artifact
+        id: meta
+        shell: pwsh
+        run: |
+          $dll = "dist/StrmAssistantLite.dll"
+          if (-not (Test-Path $dll)) { throw "Missing $dll" }
+          $item = Get-Item $dll
+          $sha256 = (Get-FileHash $dll -Algorithm SHA256).Hash
+          $vi = $item.VersionInfo
+          Write-Output "size=$($item.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "file_version=$($vi.FileVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "product_version=$($vi.ProductVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          @(
+            "### StrmAssistantLite 构建结果",
+            "- 文件大小：$($item.Length) 字节",
+            "- SHA256：``$sha256``",
+            "- FileVersion：``$($vi.FileVersion)``",
+            "- ProductVersion：``$($vi.ProductVersion)``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StrmAssistant-${{ github.ref_name }}
-          # 本仓库 csproj 固定 AssemblyName=$(MSBuildProjectName)Lite，lite 与 dev 分支产物都是 StrmAssistantLite.dll
-          path: C:\Users\runneradmin\AppData\Roaming\Emby-Server\programdata\plugins\StrmAssistant${{ (github.ref_name == 'lite' || github.ref_name == 'dev') && 'Lite' || '' }}.dll
+          name: StrmAssistantLite-${{ github.ref_name }}
+          path: dist/StrmAssistantLite.dll
+
+      - name: Publish dev-latest pre-release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = @(
+            "dev 分支自动构建预览版（Pre-release，不影响正式版自动更新）。",
+            "",
+            "- 提交：``${{ github.sha }}``",
+            "- 版本：``${{ steps.meta.outputs.product_version }}``",
+            "- 文件大小：${{ steps.meta.outputs.size }} 字节",
+            "- SHA256：``${{ steps.meta.outputs.sha256 }}``"
+          ) -join "`n"
+          git tag -f dev-latest "${{ github.sha }}"
+          git push origin refs/tags/dev-latest --force
+          gh release view dev-latest 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload dev-latest dist/StrmAssistantLite.dll --clobber
+            gh release edit dev-latest --title "dev-latest" --notes $notes --prerelease
+          } else {
+            gh release create dev-latest dist/StrmAssistantLite.dll --title "dev-latest" --notes $notes --prerelease
+          }
+
+      - name: Publish tagged release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = @(
+            "自动构建正式发布版 ``$tag``。",
+            "",
+            "- 提交：``${{ github.sha }}``",
+            "- 版本：``${{ steps.meta.outputs.product_version }}``",
+            "- 文件大小：${{ steps.meta.outputs.size }} 字节",
+            "- SHA256：``${{ steps.meta.outputs.sha256 }}``"
+          ) -join "`n"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/StrmAssistantLite.dll --clobber
+          } else {
+            gh release create $tag dist/StrmAssistantLite.dll --title $tag --notes $notes
+          }

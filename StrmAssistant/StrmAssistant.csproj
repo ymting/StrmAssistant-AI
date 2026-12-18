@@ -3,10 +3,10 @@
     <TargetFrameworks>netstandard2.1</TargetFrameworks>
     <AssemblyVersion>2.1.4.0</AssemblyVersion>
     <FileVersion>2.1.4.0</FileVersion>
-    <!-- 生产正式版 2.1.3 已发布（tag v2.1.3）；dev 迭代号 = 生产版本 +1 后加 -n 后缀（本次 2.1.4-1）。
+    <!-- 生产正式版 2.1.3 已发布（tag v2.1.3）；dev 迭代号 = 生产版本 +1 后加 -n 后缀（本次 2.1.4-2）。
          版本规则：生产正式号逐位递进；dev 号 = 生产当前版本 +1 后加 -n 后缀递增。
-         下一个 dev 迭代用 2.1.4-2，正式发版取 2.1.4；历史 dev 号 2.1.3~2.1.8 已作废归档，不得再用。 -->
-    <Version>2.1.4-1</Version>
+         下一个 dev 迭代用 2.1.4-3，正式发版取 2.1.4；历史 dev 号 2.1.3~2.1.8 已作废归档，不得再用。 -->
+    <Version>2.1.4-2</Version>
     <CopyLocalLockFileAssemblies>True</CopyLocalLockFileAssemblies>
     <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
     <AssemblyName>$(MSBuildProjectName)Lite</AssemblyName>
@@ -25,22 +25,7 @@
     <EmbeddedResource Include="Tokenizer\StrmAssistant.Tokenizer.linux_arm64.libsimple.so" LogicalName="StrmAssistant.Tokenizer.linux_arm64.libsimple.so" />
     <EmbeddedResource Include="Tokenizer\StrmAssistant.Tokenizer.osx_universal.libsimple.so" LogicalName="StrmAssistant.Tokenizer.osx_universal.libsimple.so" />
   </ItemGroup>
-  <!-- Emby 宿主程序集：只编译期引用，运行时不打包（Private=false），由 Emby 自己提供。
-       dll 不入库（见 .gitignore），编译前从 Emby system 目录拷到 lib/refs。 -->
-  <ItemGroup>
-    <Reference Include="Emby.Sqlite">
-      <HintPath>..\lib\refs\Emby.Sqlite.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="SQLitePCL.pretty">
-      <HintPath>..\lib\refs\SQLitePCL.pretty.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="SQLitePCLRawEx.core">
-      <HintPath>..\lib\refs\SQLitePCLRawEx.core.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-  </ItemGroup>
+  <!-- 所有 Emby 内部 SQLite 接口已改为纯反射访问，不再依赖本地 lib/refs/*.dll，Fork 后可直接编译。 -->
   <ItemGroup>
     <PackageReference Include="CHTCHSConv" Version="1.0.0">
     </PackageReference>
@@ -48,7 +33,7 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="Lib.Harmony" Version="2.4.3" />
+    <PackageReference Include="Lib.Harmony" Version="2.4.3" GeneratePathProperty="true" />
     <PackageReference Include="mediabrowser.server.core" Version="4.9.1.90" />
     <PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0">
       <PrivateAssets>all</PrivateAssets>
@@ -75,9 +60,13 @@
       <DependentUpon>Resources.resx</DependentUpon>
     </EmbeddedResource>
   </ItemGroup>
+  <PropertyGroup>
+    <MergedOutputDir Condition="'$(MergedOutputDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../dist'))</MergedOutputDir>
+  </PropertyGroup>
   <Target Name="PostBuild" AfterTargets="PostBuildEvent" Condition="'$(SkipPostBuild)' != 'true'">
-    <!-- Harmony 的运行时程序集不进 bin，先拷进来再一起合并 -->
-    <Copy SourceFiles="$(NuGetPackageRoot)lib.harmony\2.4.3\lib\net8.0\0Harmony.dll" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
-    <Exec Command="$(ILRepack) /out:%25AppData%25\Emby-Server\programdata\plugins\$(TargetFileName) $(TargetPath) $(TargetDir)ChineseConverter.dll $(TargetDir)0Harmony.dll /lib:$(TargetDir)" />
+    <!-- Harmony 的运行时程序集不进 bin，先拷进来再一起合并，默认输出到 dist/StrmAssistantLite.dll -->
+    <MakeDir Directories="$(MergedOutputDir)" />
+    <Copy SourceFiles="$([System.IO.Path]::Combine('$(PkgLib_Harmony)', 'lib', 'net8.0', '0Harmony.dll'))" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <Exec Command="dotnet &quot;$(ILRepack)&quot; /out:&quot;$(MergedOutputDir)/$(TargetFileName)&quot; &quot;$(TargetPath)&quot; &quot;$(TargetDir)ChineseConverter.dll&quot; &quot;$(TargetDir)0Harmony.dll&quot; /lib:&quot;$(TargetDir.TrimEnd('\').TrimEnd('/'))&quot;" />
   </Target>
 </Project>

@@ -1,7 +1,5 @@
-using Emby.Sqlite;
 using HarmonyLib;
 using MediaBrowser.Controller.Entities;
-using SQLitePCL.pretty;
 using StrmAssistant.Options;
 using System;
 using System.Collections.Generic;
@@ -82,6 +80,7 @@ namespace StrmAssistant.Mod
                 $"enabled={options?.EnhanceChineseSearch}, restore={options?.EnhanceChineseSearchRestore}, " +
                 $"appVer={Utility.AppVer}, createConnection={(_createConnection != null)}, " +
                 $"enableLoadExt={(_sqlite3EnableLoadExtension != null)}, " +
+                $"sqliteHelpers={EmbySqliteApi.IsSqliteHelpersReady}, " +
                 $"getJoinCmd={(EmbySqliteApi.GetJoinCommandText != null)}, " +
                 $"enableJoinFts={(EmbySqliteApi.EnableJoinFtsSearch != null)}");
 
@@ -161,10 +160,10 @@ namespace StrmAssistant.Mod
                 return;
             }
 
-            if (_sqlite3EnableLoadExtension is null)
+            if (_sqlite3EnableLoadExtension is null || !EmbySqliteApi.IsSqliteHelpersReady)
             {
                 Plugin.Instance.Logger.Warn(
-                    "EnhanceChineseSearch - PatchPhase1 failed: SQLitePCLEx.raw.sqlite3_enable_load_extension not found. " +
+                    "EnhanceChineseSearch - PatchPhase1 failed: SQLite reflection helpers not ready. " +
                     "Resetting option; check Emby version.");
                 ResetOptions();
                 return;
@@ -182,7 +181,7 @@ namespace StrmAssistant.Mod
             }
         }
 
-        private static void PatchPhase2(IDatabaseConnection connection)
+        private static void PatchPhase2(object connection)
         {
             var restoreOk = true;
             var patchOk = false;
@@ -190,16 +189,13 @@ namespace StrmAssistant.Mod
             try
             {
                 // IStatement 只实现了非泛型 IEnumerator，这里按原版方式逐条读取
-                var statement = DatabaseConnection.PrepareStatement(connection, TokenizerCheckQuery);
+                var statement = EmbySqliteApi.PrepareStatement(connection, TokenizerCheckQuery);
 
                 try
                 {
-                    var enumerator = (System.Collections.IEnumerator)statement;
-
-                    if (enumerator.MoveNext())
+                    if (statement is System.Collections.IEnumerator enumerator && enumerator.MoveNext())
                     {
-                        var row = enumerator.Current as IResultSet;
-                        CurrentTokenizerName = row?.GetString(0) ?? "unknown";
+                        CurrentTokenizerName = EmbySqliteApi.GetResultSetString(enumerator.Current, 0) ?? "unknown";
                     }
                 }
                 finally
@@ -270,7 +266,7 @@ namespace StrmAssistant.Mod
         }
 
         /// <summary>重建 FTS 索引（切 tokenizer 必须重建，否则新旧分词结果混在一起）。</summary>
-        private static bool RebuildFts(IDatabaseConnection connection, string tokenizerName)
+        private static bool RebuildFts(object connection, string tokenizerName)
         {
             var dropSql = "DROP TABLE IF EXISTS " + FtsTableName;
             var prefixSql = string.Equals(tokenizerName, SimpleTokenizerName, StringComparison.Ordinal)
@@ -294,23 +290,23 @@ namespace StrmAssistant.Mod
                 $"{GetSearchColumnNormalization("SeriesName")}, " +
                 $"{GetSearchColumnNormalization(albumColumn)} from MediaItems A";
 
-            DatabaseConnection.BeginTransaction(connection, (TransactionMode)1);
+            EmbySqliteApi.BeginImmediateTransaction(connection);
 
             try
             {
-                DatabaseConnection.Execute(connection, dropSql);
-                DatabaseConnection.Execute(connection, createSql);
+                EmbySqliteApi.Execute(connection, dropSql);
+                EmbySqliteApi.Execute(connection, createSql);
 
                 Plugin.Instance.Logger.Info("EnhanceChineseSearch - Filling " + FtsTableName + " Start");
-                DatabaseConnection.Execute(connection, fillSql);
-                DatabaseConnection.CommitTransaction(connection);
+                EmbySqliteApi.Execute(connection, fillSql);
+                EmbySqliteApi.CommitTransaction(connection);
                 Plugin.Instance.Logger.Info("EnhanceChineseSearch - Filling " + FtsTableName + " Complete");
 
                 return true;
             }
             catch (Exception e)
             {
-                DatabaseConnection.RollbackTransaction(connection);
+                EmbySqliteApi.RollbackTransaction(connection);
 
                 if (Plugin.Instance.DebugMode)
                 {
@@ -516,7 +512,7 @@ namespace StrmAssistant.Mod
                        nameof(CacheIdsFromTextParamsPrefix));
         }
 
-        private static bool LoadTokenizerExtension(IDatabaseConnection connection)
+        private static bool LoadTokenizerExtension(object connection)
         {
             try
             {
@@ -537,7 +533,7 @@ namespace StrmAssistant.Mod
 
                 // 先打开 sqlite 的扩展加载开关，再通过 SQLite 执行 load_extension
                 _sqlite3EnableLoadExtension.Invoke(null, new[] { db, 1 });
-                DatabaseConnection.Execute(connection,
+                EmbySqliteApi.Execute(connection,
                     $"SELECT load_extension('{TokenizerPath.Replace("'", "''")}')");
                 return true;
             }
@@ -559,7 +555,7 @@ namespace StrmAssistant.Mod
 
         [HarmonyPostfix]
         private static void CreateConnectionPostfix(object __instance, bool isReadOnly,
-            IDatabaseConnection __result)
+            object __result)
         {
             if (isReadOnly || _patchPhase2Initialized) return;
 
@@ -633,7 +629,7 @@ namespace StrmAssistant.Mod
         }
 
         [HarmonyPrefix]
-        private static void CacheIdsFromTextParamsPrefix(InternalItemsQuery query, IDatabaseConnection db)
+        private static void CacheIdsFromTextParamsPrefix(InternalItemsQuery query, object db)
         {
             var nameStartsWith = query.NameStartsWith;
 
