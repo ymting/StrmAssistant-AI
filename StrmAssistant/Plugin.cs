@@ -146,11 +146,13 @@ namespace StrmAssistant
 
             Logger.Info("Third-party plugins detected: " + ThirdPartyPluginApi.DescribeLoadedPlugins());
 
+            var resetDebugMode = false;
             if (GetOptions().AboutOptions.DebugMode)
             {
                 DebugMode = true;
                 GetOptions().AboutOptions.DebugMode = false;
-                SavePluginOptionsSuppress();
+                // 延迟到各 API 与补丁模块实例化完成之后再落盘，避免 OnOptionsSaved 在构造期访问尚未初始化的 LibraryApi 等成员
+                resetDebugMode = true;
             }
             else if (Debugger.IsAttached)
             {
@@ -188,6 +190,11 @@ namespace StrmAssistant
             _userManager.UserConfigurationUpdated += OnUserConfigurationUpdated;
             _userDataManager.UserDataSaved += OnUserDataSaved;
             CollectionFolder.LibraryOptionsUpdated += OnLibraryOptionsUpdated;
+
+            if (resetDebugMode)
+            {
+                SavePluginOptionsSuppress();
+            }
         }
 
         private void OnRefreshCompleted(object sender, GenericEventArgs<RefreshProgressInfo> e)
@@ -379,213 +386,271 @@ namespace StrmAssistant
 
         public void SavePluginOptionsSuppress()
         {
+            var options = GetOptions();
+            if (options is null) return;
+
             _currentSuppressOnOptionsSaved = true;
-            SaveOptions(GetOptions());
+            try
+            {
+                SaveOptions(options);
+            }
+            finally
+            {
+                _currentSuppressOnOptionsSaved = false;
+            }
+        }
+
+        private static string FilterScopeByList(string scope, IEnumerable<EditorSelectOption> list)
+        {
+            // 启动阶段尚未打开设置页（OnBeforeShowUI 未填充选项列表）时 list 为 null，
+            // 必须原样保留已保存的 scope，既不能抛空引用，也不能把它误清空。
+            if (list is null) return scope;
+
+            var validValues = new HashSet<string>(list.Select(option => option.Value));
+
+            return string.Join(",",
+                scope?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(validValues.Contains) ??
+                Enumerable.Empty<string>());
         }
 
         protected override bool OnOptionsSaving(PluginOptions options)
         {
-            if (string.IsNullOrEmpty(options.GeneralOptions.CatchupTaskScope))
+            if (options is null) return base.OnOptionsSaving(null);
+
+            if (options.GeneralOptions != null)
             {
-                options.GeneralOptions.CatchupTaskScope = CatchupTask.MediaInfo.ToString();
+                if (string.IsNullOrEmpty(options.GeneralOptions.CatchupTaskScope))
+                {
+                    options.GeneralOptions.CatchupTaskScope = CatchupTask.MediaInfo.ToString();
+                }
+                else if (options.IntroSkipOptions?.UnlockIntroSkip == false)
+                {
+                    var taskScope = options.GeneralOptions.CatchupTaskScope;
+                    var selectedTasks = taskScope.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                        .Where(f => f != CatchupTask.Fingerprint.ToString())
+                        .ToList();
+                    options.GeneralOptions.CatchupTaskScope = string.Join(",", selectedTasks);
+                }
             }
-            else if (!options.IntroSkipOptions.UnlockIntroSkip)
+
+            if (options.MediaInfoExtractOptions != null)
             {
-                var taskScope = options.GeneralOptions.CatchupTaskScope;
-                var selectedTasks = taskScope.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(f => f != CatchupTask.Fingerprint.ToString())
-                    .ToList();
-                options.GeneralOptions.CatchupTaskScope = string.Join(",", selectedTasks);
+                options.MediaInfoExtractOptions.LibraryScope = FilterScopeByList(
+                    options.MediaInfoExtractOptions.LibraryScope,
+                    options.MediaInfoExtractOptions.LibraryList);
             }
 
-            options.MediaInfoExtractOptions.LibraryScope = string.Join(",",
-                options.MediaInfoExtractOptions.LibraryScope
-                    ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(v => options.MediaInfoExtractOptions.LibraryList.Any(option => option.Value == v)) ??
-                Enumerable.Empty<string>());
+            if (options.IntroSkipOptions != null)
+            {
+                options.IntroSkipOptions.LibraryScope = FilterScopeByList(
+                    options.IntroSkipOptions.LibraryScope,
+                    options.IntroSkipOptions.LibraryList);
 
-            options.IntroSkipOptions.LibraryScope = string.Join(",",
-                options.IntroSkipOptions.LibraryScope
-                    ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(v => options.IntroSkipOptions.LibraryList.Any(option => option.Value == v)) ??
-                Enumerable.Empty<string>());
+                options.IntroSkipOptions.UserScope = FilterScopeByList(
+                    options.IntroSkipOptions.UserScope,
+                    options.IntroSkipOptions.UserList);
 
-            options.IntroSkipOptions.UserScope = string.Join(",",
-                options.IntroSkipOptions.UserScope
-                    ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(v => options.IntroSkipOptions.UserList.Any(option => option.Value == v)) ??
-                Enumerable.Empty<string>());
-
-            options.IntroSkipOptions.MarkerEnabledLibraryScope =
-                options.IntroSkipOptions.MarkerEnabledLibraryScope
-                    ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Contains("-1") == true
-                    ? "-1"
-                    : string.Join(",",
+                if (options.IntroSkipOptions.MarkerEnabledLibraryList != null)
+                {
+                    options.IntroSkipOptions.MarkerEnabledLibraryScope =
                         options.IntroSkipOptions.MarkerEnabledLibraryScope
                             ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                            .Where(v => options.IntroSkipOptions.MarkerEnabledLibraryList.Any(option =>
-                                option.Value == v)) ?? Enumerable.Empty<string>());
+                            .Contains("-1") == true
+                            ? "-1"
+                            : FilterScopeByList(options.IntroSkipOptions.MarkerEnabledLibraryScope,
+                                options.IntroSkipOptions.MarkerEnabledLibraryList);
+                }
+            }
 
             return base.OnOptionsSaving(options);
         }
 
         protected override void OnOptionsSaved(PluginOptions options)
         {
+            if (options is null)
+            {
+                base.OnOptionsSaved(null);
+                return;
+            }
+
             var suppress = _currentSuppressOnOptionsSaved;
+            var generalOptions = options.GeneralOptions;
+            var mediaInfoOptions = options.MediaInfoExtractOptions;
+            var introSkipOptions = options.IntroSkipOptions;
+            var experienceOptions = options.ExperienceEnhanceOptions;
 
-            if (_currentCatchupMode != options.GeneralOptions.CatchupMode)
+            if (generalOptions != null)
             {
-                _currentCatchupMode = options.GeneralOptions.CatchupMode;
-                if (options.GeneralOptions.CatchupMode)
+                if (_currentCatchupMode != generalOptions.CatchupMode)
                 {
-                    QueueManager.Initialize();
+                    _currentCatchupMode = generalOptions.CatchupMode;
+                    if (generalOptions.CatchupMode)
+                    {
+                        QueueManager.Initialize();
+                    }
+                    else
+                    {
+                        QueueManager.Dispose();
+                    }
                 }
-                else
+                UpdateCatchupScope();
+
+                if (!suppress)
                 {
-                    QueueManager.Dispose();
+                    Logger.Info("CatchupMode is set to {0}", generalOptions.CatchupMode);
+                    var catchupTaskScope = GetSelectedCatchupTaskDescription();
+                    Logger.Info("CatchupTaskScope is set to {0}",
+                        string.IsNullOrEmpty(catchupTaskScope) ? "EMPTY" : catchupTaskScope);
+                }
+
+                if (!suppress)
+                {
+                    Logger.Info("IncludeExtra is set to {0}", mediaInfoOptions?.IncludeExtra == true);
+                    Logger.Info("MaxConcurrentCount is set to {0}", generalOptions.MaxConcurrentCount);
+                    Logger.Info("CooldownDurationSeconds is set to {0}", generalOptions.CooldownDurationSeconds);
+                    Logger.Info("Tier2 MaxConcurrentCount is set to {0}", generalOptions.Tier2MaxConcurrentCount);
+
+                    var libraryScope = string.Join(", ",
+                        mediaInfoOptions?.LibraryScope
+                            ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                            .Select(v =>
+                                mediaInfoOptions.LibraryList?.FirstOrDefault(option => option.Value == v)?.Name) ??
+                        Enumerable.Empty<string>());
+                    Logger.Info("MediaInfoExtract - LibraryScope is set to {0}",
+                        string.IsNullOrEmpty(libraryScope) ? "ALL" : libraryScope);
+                }
+                if (_currentMaxConcurrentCount != generalOptions.MaxConcurrentCount)
+                {
+                    _currentMaxConcurrentCount = generalOptions.MaxConcurrentCount;
+
+                    QueueManager.UpdateMasterSemaphore(_currentMaxConcurrentCount);
+
+                    FingerprintApi?.PatchTimeout(_currentMaxConcurrentCount);
+                }
+                if (_currentTier2ConcurrentCount != generalOptions.Tier2MaxConcurrentCount)
+                {
+                    _currentTier2ConcurrentCount = generalOptions.Tier2MaxConcurrentCount;
+
+                    QueueManager.UpdateTier2Semaphore(_currentTier2ConcurrentCount);
                 }
             }
-            UpdateCatchupScope();
+            LibraryApi?.UpdateLibraryPathsInScope();
 
-            if (!suppress)
+            if (mediaInfoOptions != null)
             {
-                Logger.Info("CatchupMode is set to {0}", options.GeneralOptions.CatchupMode);
-                var catchupTaskScope = GetSelectedCatchupTaskDescription();
-                Logger.Info("CatchupTaskScope is set to {0}", string.IsNullOrEmpty(catchupTaskScope) ? "EMPTY" : catchupTaskScope);
+                if (!suppress)
+                {
+                    Logger.Info("PersistMediaInfoMode is set to {0}", mediaInfoOptions.PersistMediaInfoMode);
+                    Logger.Info("MediaInfoJsonRootFolder is set to {0}",
+                        !string.IsNullOrEmpty(mediaInfoOptions.MediaInfoJsonRootFolder)
+                            ? mediaInfoOptions.MediaInfoJsonRootFolder
+                            : "EMPTY");
+                }
+
+                _currentPersistMediaInfo = mediaInfoOptions.PersistMediaInfoMode !=
+                                           PersistMediaInfoOption.None.ToString();
+                _currentMediaInfoRestoreMode = mediaInfoOptions.PersistMediaInfoMode ==
+                                               PersistMediaInfoOption.Restore.ToString();
             }
 
-            if (!suppress)
+            if (introSkipOptions != null)
             {
-                Logger.Info("IncludeExtra is set to {0}", options.MediaInfoExtractOptions.IncludeExtra);
-                Logger.Info("MaxConcurrentCount is set to {0}", options.GeneralOptions.MaxConcurrentCount);
-                Logger.Info("CooldownDurationSeconds is set to {0}", options.GeneralOptions.CooldownDurationSeconds);
-                Logger.Info("Tier2 MaxConcurrentCount is set to {0}", options.GeneralOptions.Tier2MaxConcurrentCount);
+                if (!suppress)
+                {
+                    Logger.Info("EnableIntroSkip is set to {0}", introSkipOptions.EnableIntroSkip);
+                    Logger.Info("MaxIntroDurationSeconds is set to {0}", introSkipOptions.MaxIntroDurationSeconds);
+                    Logger.Info("MaxCreditsDurationSeconds is set to {0}", introSkipOptions.MaxCreditsDurationSeconds);
+                    Logger.Info("MinOpeningPlotDurationSeconds is set to {0}",
+                        introSkipOptions.MinOpeningPlotDurationSeconds);
+                }
+                if (_currentEnableIntroSkip != introSkipOptions.EnableIntroSkip)
+                {
+                    _currentEnableIntroSkip = introSkipOptions.EnableIntroSkip;
+                    if (introSkipOptions.EnableIntroSkip)
+                    {
+                        PlaySessionMonitor?.Initialize();
+                    }
+                    else
+                    {
+                        PlaySessionMonitor?.Dispose();
+                    }
+                }
 
-                var libraryScope = string.Join(", ",
-                    options.MediaInfoExtractOptions.LibraryScope
-                        ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                        .Select(v =>
-                            options.MediaInfoExtractOptions.LibraryList.FirstOrDefault(option => option.Value == v)
+                UpdateIntroSkipPreferences();
+
+                if (!suppress)
+                {
+                    var intoSkipLibraryScope = string.Join(", ",
+                        introSkipOptions.LibraryScope?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                            .Select(v => introSkipOptions.LibraryList?
+                                .FirstOrDefault(option => option.Value == v)
                                 ?.Name) ?? Enumerable.Empty<string>());
-                Logger.Info("MediaInfoExtract - LibraryScope is set to {0}",
-                    string.IsNullOrEmpty(libraryScope) ? "ALL" : libraryScope);
-            }
-            if (_currentMaxConcurrentCount != options.GeneralOptions.MaxConcurrentCount)
-            {
-                _currentMaxConcurrentCount = options.GeneralOptions.MaxConcurrentCount;
-
-                QueueManager.UpdateMasterSemaphore(_currentMaxConcurrentCount);
-
-                FingerprintApi.PatchTimeout(_currentMaxConcurrentCount);
-            }
-            if (_currentTier2ConcurrentCount != options.GeneralOptions.Tier2MaxConcurrentCount)
-            {
-                _currentTier2ConcurrentCount = options.GeneralOptions.Tier2MaxConcurrentCount;
-
-                QueueManager.UpdateTier2Semaphore(_currentTier2ConcurrentCount);
-            }
-            LibraryApi.UpdateLibraryPathsInScope();
-
-            if (!suppress)
-            {
-                Logger.Info("PersistMediaInfoMode is set to {0}", options.MediaInfoExtractOptions.PersistMediaInfoMode);
-                Logger.Info("MediaInfoJsonRootFolder is set to {0}",
-                    !string.IsNullOrEmpty(options.MediaInfoExtractOptions.MediaInfoJsonRootFolder)
-                        ? options.MediaInfoExtractOptions.MediaInfoJsonRootFolder
-                        : "EMPTY");
-            }
-
-            _currentPersistMediaInfo = options.MediaInfoExtractOptions.PersistMediaInfoMode !=
-                                       PersistMediaInfoOption.None.ToString();
-            _currentMediaInfoRestoreMode = options.MediaInfoExtractOptions.PersistMediaInfoMode ==
-                                           PersistMediaInfoOption.Restore.ToString();
-
-            if (!suppress)
-            {
-                Logger.Info("EnableIntroSkip is set to {0}", options.IntroSkipOptions.EnableIntroSkip);
-                Logger.Info("MaxIntroDurationSeconds is set to {0}", options.IntroSkipOptions.MaxIntroDurationSeconds);
-                Logger.Info("MaxCreditsDurationSeconds is set to {0}", options.IntroSkipOptions.MaxCreditsDurationSeconds);
-                Logger.Info("MinOpeningPlotDurationSeconds is set to {0}", options.IntroSkipOptions.MinOpeningPlotDurationSeconds);
-            }
-            if (_currentEnableIntroSkip != options.IntroSkipOptions.EnableIntroSkip)
-            {
-                _currentEnableIntroSkip = options.IntroSkipOptions.EnableIntroSkip;
-                if (options.IntroSkipOptions.EnableIntroSkip)
-                {
-                    PlaySessionMonitor.Initialize();
-                }
-                else
-                {
-                    PlaySessionMonitor.Dispose();
-                }
-            }
-
-            UpdateIntroSkipPreferences();
-
-            if (!suppress)
-            {
-                var intoSkipLibraryScope = string.Join(", ",
-                    options.IntroSkipOptions.LibraryScope?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                        .Select(v => options.IntroSkipOptions.LibraryList
-                            .FirstOrDefault(option => option.Value == v)
-                            ?.Name) ?? Enumerable.Empty<string>());
-                Logger.Info("IntroSkip - LibraryScope is set to {0}",
+                    Logger.Info("IntroSkip - LibraryScope is set to {0}",
                         string.IsNullOrEmpty(intoSkipLibraryScope) ? "ALL" : intoSkipLibraryScope);
 
-                var introSkipUserScope = string.Join(", ",
-                    options.IntroSkipOptions.UserScope?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                        .Select(v => options.IntroSkipOptions.UserList
-                            .FirstOrDefault(option => option.Value == v)
-                            ?.Name) ?? Enumerable.Empty<string>());
-                Logger.Info("IntroSkip - UserScope is set to {0}",
+                    var introSkipUserScope = string.Join(", ",
+                        introSkipOptions.UserScope?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                            .Select(v => introSkipOptions.UserList?
+                                .FirstOrDefault(option => option.Value == v)
+                                ?.Name) ?? Enumerable.Empty<string>());
+                    Logger.Info("IntroSkip - UserScope is set to {0}",
                         string.IsNullOrEmpty(introSkipUserScope) ? "ALL" : introSkipUserScope);
 
-                Logger.Info("IntroSkip - ClientScope is set to {0}", options.IntroSkipOptions.ClientScope);
-                var introSkipPreferences = GetSelectedIntroSkipPreferenceDescription();
+                    Logger.Info("IntroSkip - ClientScope is set to {0}", introSkipOptions.ClientScope);
+                    var introSkipPreferences = GetSelectedIntroSkipPreferenceDescription();
 
-                Logger.Info("IntroSkipPreferences is set to {0}",
-                    string.IsNullOrEmpty(introSkipPreferences) ? "EMPTY" : introSkipPreferences);
+                    Logger.Info("IntroSkipPreferences is set to {0}",
+                        string.IsNullOrEmpty(introSkipPreferences) ? "EMPTY" : introSkipPreferences);
+                }
             }
-            PlaySessionMonitor.UpdateLibraryPathsInScope();
-            PlaySessionMonitor.UpdateUsersInScope();
-            PlaySessionMonitor.UpdateClientInScope();
-            
-            if (!suppress)
+            PlaySessionMonitor?.UpdateLibraryPathsInScope();
+            PlaySessionMonitor?.UpdateUsersInScope();
+            PlaySessionMonitor?.UpdateClientInScope();
+
+            if (introSkipOptions != null)
             {
-                Logger.Info("UnlockIntroSkip is set to {0}", options.IntroSkipOptions.UnlockIntroSkip);
-                var markerEnabledLibraryScope = string.Join(", ",
-                    options.IntroSkipOptions.MarkerEnabledLibraryScope
-                        ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(v =>
-                            options.IntroSkipOptions.MarkerEnabledLibraryList
-                                .FirstOrDefault(option => option.Value == v)?.Name) ?? Enumerable.Empty<string>());
-                Logger.Info("MarkerEnabledLibraryScope is set to {0}",
-                    string.IsNullOrEmpty(markerEnabledLibraryScope)
-                        ? options.IntroSkipOptions.MarkerEnabledLibraryList.Any(o => o.Value != "-1") ? "ALL" : "EMPTY"
-                        : markerEnabledLibraryScope);
-                Logger.Info("IntroDetectionFingerprintMinutes is set to {0}",
-                    options.IntroSkipOptions.IntroDetectionFingerprintMinutes);
+                if (!suppress)
+                {
+                    Logger.Info("UnlockIntroSkip is set to {0}", introSkipOptions.UnlockIntroSkip);
+                    var markerEnabledLibraryList = introSkipOptions.MarkerEnabledLibraryList ??
+                                                   new List<EditorSelectOption>();
+                    var markerEnabledLibraryScope = string.Join(", ",
+                        introSkipOptions.MarkerEnabledLibraryScope
+                            ?.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(v =>
+                                markerEnabledLibraryList
+                                    .FirstOrDefault(option => option.Value == v)?.Name) ?? Enumerable.Empty<string>());
+                    Logger.Info("MarkerEnabledLibraryScope is set to {0}",
+                        string.IsNullOrEmpty(markerEnabledLibraryScope)
+                            ? markerEnabledLibraryList.Any(o => o.Value != "-1") ? "ALL" : "EMPTY"
+                            : markerEnabledLibraryScope);
+                    Logger.Info("IntroDetectionFingerprintMinutes is set to {0}",
+                        introSkipOptions.IntroDetectionFingerprintMinutes);
+                }
+                _currentUnlockIntroSkip = introSkipOptions.UnlockIntroSkip;
             }
-            _currentUnlockIntroSkip = options.IntroSkipOptions.UnlockIntroSkip;
-            FingerprintApi.UpdateLibraryPathsInScope();
-            FingerprintApi.UpdateLibraryIntroDetectionFingerprintLength();
+            FingerprintApi?.UpdateLibraryPathsInScope();
+            FingerprintApi?.UpdateLibraryIntroDetectionFingerprintLength();
 
-            if (!suppress)
+            if (experienceOptions != null)
             {
-                Logger.Info("MergeMultiVersion is set to {0}", options.ExperienceEnhanceOptions.MergeMultiVersion);
-                Logger.Info("MergeMoviesPreference is set to {0}",
-                    EnumExtensions.GetDescription(options.ExperienceEnhanceOptions.MergeMoviesPreference));
+                if (!suppress)
+                {
+                    Logger.Info("MergeMultiVersion is set to {0}", experienceOptions.MergeMultiVersion);
+                    Logger.Info("MergeMoviesPreference is set to {0}",
+                        EnumExtensions.GetDescription(experienceOptions.MergeMoviesPreference));
 
-                var suppressPluginUpdates = options.ExperienceEnhanceOptions.SuppressPluginUpdates;
-                Logger.Info("SuppressPluginUpdates is set to {0}",
-                    string.IsNullOrWhiteSpace(suppressPluginUpdates) ? "EMPTY" : suppressPluginUpdates);
-                Logger.Info("EnableDeepDelete is set to {0}",
-                    options.ExperienceEnhanceOptions.EnableDeepDelete);
-                // 老配置反序列化后该节点可能缺失，用 ?. 兜底避免保存设置时 NRE
-                Logger.Info("NoBoxsetsAutoCreation is set to {0}",
-                    options.UIFunctionOptions?.NoBoxsetsAutoCreation == true);
+                    var suppressPluginUpdates = experienceOptions.SuppressPluginUpdates;
+                    Logger.Info("SuppressPluginUpdates is set to {0}",
+                        string.IsNullOrWhiteSpace(suppressPluginUpdates) ? "EMPTY" : suppressPluginUpdates);
+                    Logger.Info("EnableDeepDelete is set to {0}",
+                        experienceOptions.EnableDeepDelete);
+                    // 老配置反序列化后该节点可能缺失，用 ?. 兜底避免保存设置时 NRE
+                    Logger.Info("NoBoxsetsAutoCreation is set to {0}",
+                        options.UIFunctionOptions?.NoBoxsetsAutoCreation == true);
+                }
+                _currentMergeMultiVersion = experienceOptions.MergeMultiVersion;
             }
-            _currentMergeMultiVersion = options.ExperienceEnhanceOptions.MergeMultiVersion;
 
             if (suppress) _currentSuppressOnOptionsSaved = false;
 
@@ -613,17 +678,22 @@ namespace StrmAssistant
             // 中文搜索：从开变关时不能直接停，必须标记「下次启动恢复官方 tokenizer 并重建索引」，
             // 否则 fts_search9 会指向一个已不存在的 simple 分词器，搜索直接失效
             var searchOptions = options.SearchEnhanceOptions;
-            var enhanceChineseSearch = searchOptions.EnhanceChineseSearch;
+            if (searchOptions != null)
+            {
+                var enhanceChineseSearch = searchOptions.EnhanceChineseSearch;
 
-            if (_currentEnhanceChineseSearch && !enhanceChineseSearch &&
-                !searchOptions.EnhanceChineseSearchRestore)
-            {
-                _currentEnhanceChineseSearch = false;
-                EnhanceChineseSearch.MarkRestoreRequired();
-            }
-            else
-            {
-                _currentEnhanceChineseSearch = enhanceChineseSearch;
+                // 仅在用户主动关闭开关（!suppress）时标记恢复官方分词器；
+                // 启动期内部失败回滚（ResetOptions，suppress == true）未曾改库，不应误触发 Restore。
+                if (!suppress && _currentEnhanceChineseSearch && !enhanceChineseSearch &&
+                    !searchOptions.EnhanceChineseSearchRestore)
+                {
+                    _currentEnhanceChineseSearch = false;
+                    EnhanceChineseSearch.MarkRestoreRequired();
+                }
+                else
+                {
+                    _currentEnhanceChineseSearch = enhanceChineseSearch;
+                }
             }
 
             base.OnOptionsSaved(options);

@@ -56,6 +56,7 @@ namespace StrmAssistant.Mod
         public static string CurrentTokenizerName { get; private set; } = "unknown";
 
         private static MethodInfo _createConnection;
+        private static MethodInfo _sqlite3EnableLoadExtension;
         private static readonly object Lock = new object();
         private static bool _patchPhase2Initialized;
 
@@ -80,6 +81,7 @@ namespace StrmAssistant.Mod
                 $"EnhanceChineseSearch - init: options={(options == null ? "NULL" : "ok")}, " +
                 $"enabled={options?.EnhanceChineseSearch}, restore={options?.EnhanceChineseSearchRestore}, " +
                 $"appVer={Utility.AppVer}, createConnection={(_createConnection != null)}, " +
+                $"enableLoadExt={(_sqlite3EnableLoadExtension != null)}, " +
                 $"getJoinCmd={(EmbySqliteApi.GetJoinCommandText != null)}, " +
                 $"enableJoinFts={(EmbySqliteApi.EnableJoinFtsSearch != null)}");
 
@@ -110,11 +112,11 @@ namespace StrmAssistant.Mod
 
         protected override void OnInitialize()
         {
-            // 把 sqlite3_enable_load_extension 复制成 stub，用来绕过 Emby 默认禁用扩展加载
-            var targetMethod = AccessTools.Method(AccessTools.TypeByName("SQLitePCLEx.raw"),
-                "sqlite3_enable_load_extension");
-
-            PatchManager.ReversePatch(PatchTracker, targetMethod, nameof(EnableLoadExtensionStub));
+            // 直接反射获取 SQLitePCLEx.raw.sqlite3_enable_load_extension，
+            // 避免依赖 Harmony ReversePatch（既省掉一次无意义的 IL detour，也不再在未启用时产生启动警告）。
+            var rawType = AccessTools.TypeByName("SQLitePCLEx.raw");
+            _sqlite3EnableLoadExtension = rawType?.GetMethod("sqlite3_enable_load_extension",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
 
             _createConnection = EmbySqliteApi.CreateConnection;
         }
@@ -141,16 +143,41 @@ namespace StrmAssistant.Mod
 
         private static void PatchPhase1()
         {
-            if (!EnsureTokenizerExists() ||
-                !PatchManager.PatchUnpatch(Instance.PatchTracker, true, _createConnection, null,
+            if (!EnsureTokenizerExists())
+            {
+                Plugin.Instance.Logger.Warn(
+                    "EnhanceChineseSearch - PatchPhase1 failed: libsimple.so export or verification failed. " +
+                    "Resetting option; check permissions and disk space.");
+                ResetOptions();
+                return;
+            }
+
+            if (_createConnection is null)
+            {
+                Plugin.Instance.Logger.Warn(
+                    "EnhanceChineseSearch - PatchPhase1 failed: BaseSqliteRepository.CreateConnection not found. " +
+                    "Resetting option; check Emby version.");
+                ResetOptions();
+                return;
+            }
+
+            if (_sqlite3EnableLoadExtension is null)
+            {
+                Plugin.Instance.Logger.Warn(
+                    "EnhanceChineseSearch - PatchPhase1 failed: SQLitePCLEx.raw.sqlite3_enable_load_extension not found. " +
+                    "Resetting option; check Emby version.");
+                ResetOptions();
+                return;
+            }
+
+            if (!PatchManager.PatchUnpatch(Instance.PatchTracker, true, _createConnection, null,
                     nameof(CreateConnectionPostfix)))
             {
                 // 用 Warn 而非 Debug：这里失败会把用户刚勾的开关重置掉，
                 // 静默失败会让人以为"勾了没重启"，排查极其困难
                 Plugin.Instance.Logger.Warn(
-                    "EnhanceChineseSearch - PatchPhase1 failed (tokenizer export or CreateConnection patch). " +
-                    "Resetting option; check Emby version and libsimple.so.");
-
+                    "EnhanceChineseSearch - PatchPhase1 failed: CreateConnection patch failed. " +
+                    "Resetting option; check Harmony error logs above.");
                 ResetOptions();
             }
         }
@@ -228,10 +255,10 @@ namespace StrmAssistant.Mod
             }
             catch (Exception e)
             {
+                Plugin.Instance.Logger.Warn("EnhanceChineseSearch - PatchPhase2 Failed: " + e.Message);
+
                 if (Plugin.Instance.DebugMode)
                 {
-                    Plugin.Instance.Logger.Debug("EnhanceChineseSearch - PatchPhase2 Failed");
-                    Plugin.Instance.Logger.Debug(e.Message);
                     Plugin.Instance.Logger.Debug(e.StackTrace);
                 }
             }
@@ -489,24 +516,35 @@ namespace StrmAssistant.Mod
                        nameof(CacheIdsFromTextParamsPrefix));
         }
 
-        [HarmonyReversePatch(HarmonyReversePatchType.Original)]
-        private static int EnableLoadExtensionStub(object db, int onoff)
-        {
-            throw new NotImplementedException();
-        }
-
         private static bool LoadTokenizerExtension(IDatabaseConnection connection)
         {
             try
             {
-                // 先打开 sqlite 的扩展加载开关，再 load_extension
-                EnableLoadExtensionStub(Traverse.Create(connection).Field("db").GetValue(), 1);
-                DatabaseConnection.Execute(connection, "SELECT load_extension('" + TokenizerPath + "')");
+                if (_sqlite3EnableLoadExtension is null)
+                {
+                    Plugin.Instance.Logger.Warn(
+                        "EnhanceChineseSearch - Load tokenizer failed: sqlite3_enable_load_extension not found.");
+                    return false;
+                }
+
+                var db = Traverse.Create(connection).Field("db").GetValue();
+                if (db is null)
+                {
+                    Plugin.Instance.Logger.Warn(
+                        "EnhanceChineseSearch - Load tokenizer failed: connection db handle is null.");
+                    return false;
+                }
+
+                // 先打开 sqlite 的扩展加载开关，再通过 SQLite 执行 load_extension
+                _sqlite3EnableLoadExtension.Invoke(null, new[] { db, 1 });
+                DatabaseConnection.Execute(connection,
+                    $"SELECT load_extension('{TokenizerPath.Replace("'", "''")}')");
                 return true;
             }
             catch (Exception e)
             {
-                Plugin.Instance.Logger.Warn("EnhanceChineseSearch - Load tokenizer failed: " + e.Message);
+                var reason = e.InnerException?.Message ?? e.Message;
+                Plugin.Instance.Logger.Warn("EnhanceChineseSearch - Load tokenizer failed: " + reason);
 
                 if (Plugin.Instance.DebugMode)
                 {

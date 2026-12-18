@@ -2,6 +2,7 @@ using HarmonyLib;
 using System;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 
 namespace StrmAssistant.Mod
 {
@@ -33,7 +34,7 @@ namespace StrmAssistant.Mod
                 // 且运行时命名空间是 Emby.Sqlite（非元数据里看到的 Emby.Server.Implementations.Data）。
                 // 完整社区版用 typeof(BaseSqliteRepository) 编译期引用，天然正确；
                 // 本 fork 改成字符串反射后曾从错误的程序集 + 命名空间找，导致 CreateConnection 一直为 null。
-                // 实测（4.9.1.90）：Emby.Sqlite.BaseSqliteRepository，CreateConnection 定义在此类型上。
+                // 实测（4.9.1.90 / 4.10.1.0 / 4.10.3.0）：Emby.Sqlite.BaseSqliteRepository。
                 var sqliteAssembly = Assembly.Load("Emby.Sqlite");
                 var baseRepository = sqliteAssembly?.GetType("Emby.Sqlite.BaseSqliteRepository");
 
@@ -50,19 +51,36 @@ namespace StrmAssistant.Mod
                 GetJoinCommandText = PickMethod(repository, "GetJoinCommandText");
                 CreateSearchTerm = PickMethod(repository, "CreateSearchTerm");
                 CacheIdsFromTextParams = PickMethod(repository, "CacheIdsFromTextParams");
-                // CreateConnection 有 0/1/2 参三个重载，postfix 签名是 (instance, bool isReadOnly, result)，
-                // 必须挑 1 参（bool isReadOnly）那个；挑 0 参则注入不到 isReadOnly，挑 2 参多余一个 token。
-                CreateConnection = PickMethod(baseRepository, "CreateConnection", 1);
+                // CreateConnection 有 () / (bool) / (bool, CancellationToken) 三个重载，
+                // 前两个均直接转发给 2 参核心实现；优先挂载 2 参版可避免转发方法被 ARM64 JIT 内联，
+                // 同时覆盖直接传入 CancellationToken 的调用方，若旧版缺失则回退到 1 参版。
+                CreateConnection = PickCreateConnection(baseRepository);
 
                 if (GetJoinCommandText is null)
                 {
                     Plugin.Instance?.Logger?.Warn($"{nameof(EmbySqliteApi)} - GetJoinCommandText not found");
+                }
+
+                if (CreateConnection is null)
+                {
+                    Plugin.Instance?.Logger?.Warn($"{nameof(EmbySqliteApi)} - CreateConnection not found");
                 }
             }
             catch (Exception e)
             {
                 Plugin.Instance?.Logger?.Warn($"{nameof(EmbySqliteApi)} Init Failed: {e.Message}");
             }
+        }
+
+        private static MethodInfo PickCreateConnection(Type baseRepository)
+        {
+            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+
+            return baseRepository.GetMethod("CreateConnection", flags, null,
+                       new[] { typeof(bool), typeof(CancellationToken) }, null)
+                   ?? baseRepository.GetMethod("CreateConnection", flags, null, new[] { typeof(bool) }, null)
+                   ?? PickMethod(baseRepository, "CreateConnection", 2)
+                   ?? PickMethod(baseRepository, "CreateConnection", 1);
         }
 
         /// <summary>

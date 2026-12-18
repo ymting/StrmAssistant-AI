@@ -164,7 +164,7 @@ namespace StrmAssistant.Mod
         }
 
         /// <summary>
-        /// 把目标方法复制成 stub（用于调用原方法实现，例如 sqlite3_enable_load_extension）。
+        /// 把目标方法复制成 stub（用于调用非公开原方法实现）。
         /// </summary>
         internal static bool ReversePatch(PatchTracker tracker, MethodBase targetMethod, string stub)
         {
@@ -172,7 +172,7 @@ namespace StrmAssistant.Mod
 
             if (targetMethod is null)
             {
-                Plugin.Instance.Logger.Warn($"{tracker.Name} Init Failed - reverse patch target not found");
+                Plugin.Instance?.Logger?.Warn($"{tracker.Name} Init Failed - reverse patch target not found");
                 tracker.FallbackPatchApproach = PatchApproach.None;
                 return false;
             }
@@ -185,7 +185,7 @@ namespace StrmAssistant.Mod
                 {
                     HarmonyMod.CreateReversePatcher(targetMethod, harmonyMethod).Patch();
 
-                    if (Plugin.Instance.DebugMode)
+                    if (Plugin.Instance?.DebugMode == true)
                     {
                         Plugin.Instance.Logger.Debug(
                             $"ReversePatch {targetMethod.DeclaringType?.Name}.{targetMethod.Name} for {tracker.Name} Success");
@@ -195,14 +195,16 @@ namespace StrmAssistant.Mod
                 }
                 catch (Exception e)
                 {
-                    if (Plugin.Instance.DebugMode)
+                    var reason = e.InnerException?.Message ?? e.Message;
+                    Plugin.Instance?.Logger?.Warn($"{tracker.Name} ReversePatch Failed: {reason}");
+
+                    if (Plugin.Instance?.DebugMode == true)
                     {
                         Plugin.Instance.Logger.Debug(e.Message);
                         Plugin.Instance.Logger.Debug(e.StackTrace);
                     }
 
                     tracker.FallbackPatchApproach = PatchApproach.Reflection;
-                    Plugin.Instance.Logger.Warn($"{tracker.Name} ReversePatch Failed");
                 }
             }
 
@@ -212,12 +214,30 @@ namespace StrmAssistant.Mod
         internal static bool PatchUnpatch(PatchTracker tracker, bool apply, MethodBase targetMethod,
             string prefix = null, string postfix = null, string transpiler = null, string finalizer = null)
         {
-            if (tracker.FallbackPatchApproach != PatchApproach.Harmony) return false;
-            if (HarmonyMod is null) return false;
+            if (tracker.FallbackPatchApproach != PatchApproach.Harmony)
+            {
+                if (apply)
+                {
+                    Plugin.Instance?.Logger?.Warn(
+                        $"{tracker.Name} Patch Skipped: fallback approach is {tracker.FallbackPatchApproach}");
+                }
+
+                return false;
+            }
+
+            if (HarmonyMod is null)
+            {
+                if (apply)
+                {
+                    Plugin.Instance?.Logger?.Warn($"{tracker.Name} Patch Skipped: HarmonyMod is null");
+                }
+
+                return false;
+            }
 
             if (targetMethod is null)
             {
-                Plugin.Instance.Logger.Warn($"{tracker.Name} Init Failed - target method not found");
+                Plugin.Instance?.Logger?.Warn($"{tracker.Name} Init Failed - target method not found");
                 tracker.FallbackPatchApproach = PatchApproach.None;
                 return false;
             }
@@ -241,7 +261,7 @@ namespace StrmAssistant.Mod
                     }
                 }
 
-                if (Plugin.Instance.DebugMode)
+                if (Plugin.Instance?.DebugMode == true)
                 {
                     Plugin.Instance.Logger.Debug(
                         $"{(apply ? "Patch" : "Unpatch")} {targetMethod.DeclaringType?.Name}.{targetMethod.Name} " +
@@ -254,10 +274,11 @@ namespace StrmAssistant.Mod
             {
                 // 补丁失败会让整个 mod 静默失效（中文搜索开关还会被回滚），
                 // 异常原因必须进常规日志，不能只在 DebugMode 才看得见。
-                Plugin.Instance.Logger.Warn(
-                    $"{tracker.Name} {(apply ? "Patch" : "Unpatch")} Failed: {e.Message}");
+                var reason = e.InnerException?.Message ?? e.Message;
+                Plugin.Instance?.Logger?.Warn(
+                    $"{tracker.Name} {(apply ? "Patch" : "Unpatch")} Failed ({targetMethod.DeclaringType?.Name}.{targetMethod.Name}): {reason}");
 
-                if (Plugin.Instance.DebugMode)
+                if (Plugin.Instance?.DebugMode == true)
                 {
                     Plugin.Instance.Logger.Debug(e.StackTrace);
                 }
