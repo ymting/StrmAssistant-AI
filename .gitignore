@@ -57,3 +57,6 @@ build/
 
 # WorkBuddy 会话记忆与项目数据（含内部排障记录与环境信息），只留本地
 /.workbuddy/
+
+# meow-memory 记忆库（隐藏目录，误删不可恢复），只留本地，绝不入库
+/.dsh-meow/

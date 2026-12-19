@@ -43,6 +43,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using static StrmAssistant.Options.GeneralOptions;
 using static StrmAssistant.Options.IntroSkipOptions;
 using static StrmAssistant.Options.MediaInfoExtractOptions;
@@ -112,6 +113,10 @@ namespace StrmAssistant
             Instance = this;
             Logger = logManager.GetLogger(Name);
             Logger.Info("Plugin is getting loaded.");
+
+            // 旧配置兼容迁移必须在第一次 GetOptions() 之前完成：
+            // 否则旧版 ModOptions 节里的搜索开关读不到新节 SearchEnhanceOptions，会静默变成关闭。
+            MigrateLegacyOptionsFile(applicationPaths);
 
             // 本分支按 Emby 4.9 的公开接口编译（IItemRepository / IMediaSourceManager / IMediaMountManager 均有变更），
             // 在 4.8 及更早版本上会因找不到方法而报 MissingMethodException，这里提前给出明确提示。
@@ -974,6 +979,66 @@ namespace StrmAssistant
             options.SearchEnhanceOptions.Initialize();
 
             return base.OnBeforeShowUI(options);
+        }
+
+        /// <summary>
+        /// 升级兼容：在 Emby 读取配置前迁移旧版配置（ModOptions → SearchEnhanceOptions、清理旧 ModStatus）。
+        /// 配置文件位置与 Emby 的 PluginOptionsStore 一致：{PluginConfigurationsPath}/{插件名}.json。
+        /// 任何失败都只记录日志，不影响插件加载，且原文件保持不动。
+        /// </summary>
+        private void MigrateLegacyOptionsFile(IApplicationPaths applicationPaths)
+        {
+            string tempPath = null;
+            try
+            {
+                var configurationPath = applicationPaths?.PluginConfigurationsPath;
+                if (string.IsNullOrWhiteSpace(configurationPath)) return;
+
+                var filePath = Path.Combine(configurationPath, Name + ".json");
+                if (!File.Exists(filePath)) return;
+
+                var originalJson = File.ReadAllText(filePath, Encoding.UTF8);
+                var result = LegacyOptionsMigration.Apply(originalJson);
+
+                foreach (var warning in result.Warnings)
+                {
+                    Logger.Warn("OptionsMigration - " + warning);
+                }
+
+                if (!result.Changed || string.IsNullOrEmpty(result.UpdatedJson)) return;
+
+                // 先写同目录临时文件再原子替换，避免写到一半断电/崩溃留下半截 JSON
+                tempPath = filePath + ".migrating-" + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllText(tempPath, result.UpdatedJson, new UTF8Encoding(false));
+                // File.Replace 在同目录内原子替换（备份参数传 null 不额外生成备份文件）
+                File.Replace(tempPath, filePath, null);
+                tempPath = null;
+
+                foreach (var note in result.Notes)
+                {
+                    Logger.Info("OptionsMigration - " + note);
+                }
+
+                Logger.Info("OptionsMigration - 旧配置迁移完成并已写回: " + filePath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("OptionsMigration - 旧配置迁移失败，原配置文件保持不动: " + ex.Message);
+            }
+            finally
+            {
+                if (tempPath != null)
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath)) File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // 清理临时文件失败不应影响插件加载
+                    }
+                }
+            }
         }
 
         /// <summary>
